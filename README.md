@@ -15,7 +15,7 @@ The screenshot was taken after turning off the connection and reloading the page
 
 ## Run it
 
-You need [Node.js](https://nodejs.org/) 18 or newer.
+You need [Node.js](https://nodejs.org/) 20 or newer.
 
 ```
 npm install
