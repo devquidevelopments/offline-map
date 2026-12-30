@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fyp-cache';
+const CACHE_NAME = 'fyp-cache-v2';
 const toCache = [
     '/',
     '/home.html',
