@@ -110,22 +110,107 @@
     <div id="map"></div>
 </body>
 <script>
-    let db;
-    let request = indexedDB.open('mapTiles', 1);
+    // Get a key at https://www.thunderforest.com/ and paste it here. It is visible to anyone who opens the page.
+    const THUNDERFOREST_API_KEY = '';
+    const LAST_LOCATION = 'lastLocation';
 
-    request.onsuccess = function (event) {
-        db = event.target.result;
-        console.log("Database opened successfully");
-    };
+    // Resolves to the database, or to null if it can't be opened, so the map still works without saving
+    function openDatabase() {
+        return new Promise((resolve) => {
+            const request = indexedDB.open('mapTiles', 2);
 
-    request.onupgradeneeded = function (event) {
-        const db = event.target.result;
-        const objectStore = db.createObjectStore("tiles", { keyPath: "key" });
-    };
+            request.onupgradeneeded = function (event) {
+                const db = event.target.result;
+                // Version 1 could only hold images from the previous map provider
+                if (db.objectStoreNames.contains('tiles')) {
+                    db.deleteObjectStore('tiles');
+                }
+                db.createObjectStore('tiles', { keyPath: 'key' });
+            };
 
-    request.onerror = function (event) {
-        console.log("Database error: " + event.target.errorCode);
-    };
+            request.onsuccess = function (event) {
+                const db = event.target.result;
+                db.onversionchange = () => db.close();
+                resolve(db);
+            };
+
+            request.onerror = function () {
+                console.error('Database error:', request.error);
+                resolve(null);
+            };
+
+            request.onblocked = function () {
+                console.warn('Close other tabs of this app so that maps can be saved');
+                resolve(null);
+            };
+        });
+    }
+
+    function getSavedTile(db, key) {
+        return new Promise((resolve, reject) => {
+            const request = db.transaction('tiles', 'readonly').objectStore('tiles').get(key);
+            request.onsuccess = () => resolve(request.result && request.result.img);
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    function saveTile(db, key, img) {
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction('tiles', 'readwrite');
+            transaction.objectStore('tiles').put({ key, img });
+            transaction.oncomplete = () => resolve();
+            transaction.onabort = () => reject(transaction.error);
+        });
+    }
+
+    // Shows each image from the database if it is there, otherwise downloads and saves it
+    const SavedTileLayer = L.TileLayer.extend({
+        createTile: function (coords, done) {
+            const tile = document.createElement('img');
+            tile.alt = '';
+
+            this.loadImage(coords)
+                .then((img) => {
+                    const objectUrl = URL.createObjectURL(img);
+                    tile.onload = () => {
+                        URL.revokeObjectURL(objectUrl);
+                        done(null, tile);
+                    };
+                    tile.onerror = () => {
+                        URL.revokeObjectURL(objectUrl);
+                        done(new Error('Map image could not be shown'), tile);
+                    };
+                    tile.src = objectUrl;
+                })
+                .catch((err) => done(err, tile));
+
+            return tile;
+        },
+
+        loadImage: async function (coords) {
+            const key = `${coords.z}/${coords.x}/${coords.y}.png`;
+            const url = this.getTileUrl(coords);
+            const db = this.options.db;
+
+            if (db) {
+                const saved = await getSavedTile(db, key).catch((err) => console.error('Could not read map image', err));
+                if (saved) {
+                    return saved;
+                }
+            }
+
+            const response = await fetch(url);
+            if (!response.ok) {
+                throw new Error(`Map image request failed: ${response.status}`);
+            }
+            const img = await response.blob();
+
+            if (db) {
+                saveTile(db, key, img).catch((err) => console.error('Could not save map image', err));
+            }
+            return img;
+        }
+    });
 
     var map = L.map('map', { zoomControl: false });
     L.control.zoom({ position: 'bottomright' }).addTo(map);
@@ -140,105 +225,52 @@
         fill: false
     }
 
-    navigator.geolocation.watchPosition(success, error, locOptions)
+    let user, acc, search;
 
-    let loc, user, acc, zoomed, search, marker, loaded;
+    openDatabase().then(startMap);
+
+    function startMap(db) {
+        if (!THUNDERFOREST_API_KEY) {
+            console.warn('THUNDERFOREST_API_KEY is not set in home.html');
+        }
+
+        new SavedTileLayer('https://tile.thunderforest.com/atlas/{z}/{x}/{y}.png?apikey={apikey}', {
+            maxZoom: 18,
+            apikey: THUNDERFOREST_API_KEY,
+            db: db,
+            attribution: 'Maps &copy; <a href="https://www.thunderforest.com">Thunderforest</a>, Data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
+        }).addTo(map);
+
+        // A device often can't find its location while offline, so open where the map was last used
+        const last = JSON.parse(localStorage.getItem(LAST_LOCATION));
+        if (last) {
+            map.setView(last.loc, last.zoom);
+        }
+
+        navigator.geolocation.watchPosition(success, error, locOptions);
+    }
 
     function success(pos) {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
+        const loc = [pos.coords.latitude, pos.coords.longitude];
         const accuracy = pos.coords.accuracy;
 
-        loc = [lat, lng];
-
-        map.setView(loc, 17);
-        var tileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            maxZoom: 18,
-            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-        })
-
-        function saveTiles(event) {
-            var tileUrl = event.tile.getAttribute('src');
-            var key = `${event.coords.z}/${event.coords.x}/${event.coords.y}.png`;
-
-            fetch(tileUrl)
-                .then(response => response.blob())
-                .then(imageBlob => {
-                    // Create an object to store in IndexedDB
-                    const imageData = {
-                        key: key,
-                        coords: { lat, lng },
-                        url: tileUrl,
-                        img: imageBlob
-                    };
-
-                    // Open a transaction on the database
-                    const transaction = db.transaction(['tiles'], 'readwrite');
-
-                    // Add the object to the object store
-                    const objectStore = transaction.objectStore('tiles');
-                    const addRequest = objectStore.add(imageData);
-
-                    addRequest.onsuccess = () => {
-                        console.log('Tile stored successfully');
-                    };
-
-                    addRequest.onerror = () => {
-                        console.log('Tile already exists in database');
-                    };
-                })
-                .catch(error => {
-                    console.error(error);
-                });
-        }
-
-        function loadTiles(event) {
-            var tile = event.tile;
-            var tileUrl = tile.getAttribute('src');
-            var key = `${event.coords.z}/${event.coords.x}/${event.coords.y}.png`;
-
-            const transaction = db.transaction(['tiles'], 'readonly');
-            const objectStore = transaction.objectStore('tiles');
-            const keyrange = IDBKeyRange.only(key);
-            const request = objectStore.openCursor(keyrange);
-
-            request.onsuccess = (event) => {
-                const cursor = event.target.result;
-                if (cursor) {
-                    const tileData = Object.values(cursor.value);
-                    tile.src = URL.createObjectURL(tileData[3]);
-                    tileLayer.off('tileload', saveTiles);
-                    cursor.continue();
-                }
-            }
-
-            request.onerror = (event) => {
-                console.log(`Couldn't find tile with key: ${key}`);
-                tileLayer.on('tileload', saveTiles);
-            }
-        }
-        tileLayer.on('tileloadstart', loadTiles);
-
-        tileLayer.addTo(map);
         if (user) {
-            map.removeLayer(user);
-            map.removeLayer(acc);
+            user.setLatLng(loc);
+            acc.setLatLng(loc).setRadius(accuracy);
+        } else {
+            map.setView(loc, 17);
+            user = L.marker(loc).addTo(map);
+            acc = L.circle(loc, { radius: accuracy }).addTo(map);
+            map.fitBounds(acc.getBounds(), { animate: false });
         }
 
-        user = L.marker(loc).addTo(map);
-        acc = L.circle(loc, { radius: accuracy }).addTo(map);
-
-        if (!zoomed) {
-            zoomed = map.fitBounds(acc.getBounds())
-        }
-
-        map.setView(loc);
+        localStorage.setItem(LAST_LOCATION, JSON.stringify({ loc, zoom: map.getZoom() }));
     }
 
     function error(err) {
         if (err.code === 1) {
             alert("Please enable location access");
-        } else {
+        } else if (!localStorage.getItem(LAST_LOCATION)) {
             alert("Cannot get current location");
         }
     }
